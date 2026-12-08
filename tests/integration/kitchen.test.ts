@@ -358,3 +358,65 @@ describe('add-ons on the board', () => {
     expect(new Set(forTable.map((t: any) => t.kotId)).size).toBe(2);
   });
 });
+
+/**
+ * A ticket stuck on the board with every item served.
+ *
+ * Seen live: two "served" writes to one round landed 3 ms apart, each read the
+ * other item as still ready, and the round was saved as "ready" with every
+ * item served. The board reads the round's status, so the card never left.
+ */
+describe('a fully served round leaves the board', () => {
+  it('serves the round when two items are served at the same moment', async () => {
+    const order = await customerOrder(
+      h,
+      'V1',
+      [
+        { productCode: 'BEV001', quantity: 1 },
+        { productCode: 'SNK001', quantity: 1 },
+      ],
+      'race-round-1',
+    );
+    const ticket = await findTicket(h, order.data.sessionId);
+    const [first, second] = ticket.items.map((i: any) => i.itemId);
+    await setItemStatus(h, ticket.roundId, first, 'ready');
+    await setItemStatus(h, ticket.roundId, second, 'ready');
+
+    // Several rounds of simultaneous writes, so the race actually gets hit.
+    const results = await Promise.all([
+      setItemStatus(h, ticket.roundId, first, 'served', h.tokens.waiter),
+      setItemStatus(h, ticket.roundId, second, 'served', h.tokens.waiter),
+    ]);
+    expect(results.map((r) => r.status)).toEqual([200, 200]);
+
+    const stored = await OrderRound.findById(ticket.roundId).lean();
+    expect(stored?.items.map((i) => i.status)).toEqual(['served', 'served']);
+    expect(stored?.status).toBe('served');
+    expect(await findTicket(h, order.data.sessionId)).toBeUndefined();
+  });
+
+  it('drops a round already stored as ready with every item served', async () => {
+    const order = await customerOrder(
+      h,
+      'R4',
+      [{ productCode: 'BEV001', quantity: 1 }],
+      'stuck-round-1',
+    );
+    const ticket = await findTicket(h, order.data.sessionId);
+    await setItemStatus(h, ticket.roundId, ticket.items[0].itemId, 'ready');
+
+    // The state the race left behind, written directly.
+    await OrderRound.updateOne(
+      { _id: ticket.roundId },
+      { $set: { 'items.$[].status': 'served', status: 'ready', readyAt: new Date(0) } },
+    );
+
+    expect(await findTicket(h, order.data.sessionId)).toBeUndefined();
+    const nag = await h.api('GET', '/kitchen/ready?thresholdMinutes=0', {
+      token: h.tokens.waiter,
+    });
+    expect(nag.data.rounds.some((r: any) => r.roundId === ticket.roundId)).toBe(false);
+    // Nothing was rewritten to tidy the board.
+    expect((await OrderRound.findById(ticket.roundId).lean())?.status).toBe('ready');
+  });
+});

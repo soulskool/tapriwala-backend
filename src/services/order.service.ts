@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 
 import {
   AUDIT_ACTION,
@@ -16,6 +16,7 @@ import {
   type KitchenStation,
   type OrderSource,
   type OrderType,
+  type RoundStatus,
 } from '../config/constants.js';
 import { env } from '../config/env.js';
 import {
@@ -336,6 +337,46 @@ export interface UpdateItemStatusInput {
 export async function updateItemStatus(
   input: UpdateItemStatusInput,
 ): Promise<{ round: OrderRoundDocument; item: IOrderItem }> {
+  for (let attempt = 1; ; attempt += 1) {
+    const applied = await applyItemStatus(input);
+    if (applied.kind === 'unchanged') return { round: applied.round, item: applied.item };
+    if (applied.kind === 'saved') return finishItemStatus(input, applied);
+    // Someone else wrote this round between our read and our write.
+    if (attempt >= ITEM_STATUS_WRITE_ATTEMPTS) {
+      throw ApiError.conflict('This order changed at the same moment. Try again.');
+    }
+  }
+}
+
+/**
+ * How many times an item change is re-read and re-applied when another write
+ * to the same round lands in between. Two or three is the most a café sees.
+ */
+const ITEM_STATUS_WRITE_ATTEMPTS = 5;
+
+type AppliedItemStatus =
+  | { kind: 'unchanged'; round: OrderRoundDocument; item: IOrderItem }
+  | { kind: 'conflict' }
+  | {
+      kind: 'saved';
+      round: OrderRoundDocument;
+      item: IOrderItem;
+      previousStatus: ItemStatus;
+      previousRoundStatus: RoundStatus;
+    };
+
+/**
+ * Reads the round, moves the item, re-derives the round, and saves — but only
+ * if nobody wrote the round since it was read.
+ *
+ * Without that guard two "served" taps on one ticket (two devices, or a retry
+ * over a slow link) each read the other item as still ready, each derived the
+ * round as "ready", and the last save left a round stored as ready with every
+ * item served: a ticket the kitchen could not clear. The round's status is
+ * derived from its items, so it must be derived from the items as they are
+ * when it is written.
+ */
+async function applyItemStatus(input: UpdateItemStatusInput): Promise<AppliedItemStatus> {
   const round = await getRoundOrThrow(input.roundId);
   const item = round.items.id(input.itemId);
   if (!item) throw ApiError.notFound('Item not found on this order');
@@ -345,7 +386,7 @@ export async function updateItemStatus(
 
   if (previousStatus === input.status) {
     // Idempotent: a double-tap on the KDS is not an error.
-    return { round, item };
+    return { kind: 'unchanged', round, item };
   }
 
   const allowed = ITEM_STATUS_TRANSITIONS[previousStatus] ?? [];
@@ -362,6 +403,10 @@ export async function updateItemStatus(
     throw ApiError.forbidden('Kitchen can set accepted, preparing or ready only');
   }
 
+  // The version this change was worked out from. `updatedAt` moves on every
+  // save, so a round someone else saved since no longer matches it.
+  round.$where = { updatedAt: round.updatedAt };
+
   stampTransition(item, input.status, input.actor, input.reason ?? '');
 
   // Money is recomputed here because a cancellation removes a line from the bill.
@@ -374,8 +419,26 @@ export async function updateItemStatus(
   if (round.status === ROUND_STATUS.READY && !round.readyAt) round.readyAt = new Date();
   if (round.status === ROUND_STATUS.SERVED && !round.servedAt) round.servedAt = new Date();
 
-  await round.save();
+  try {
+    await round.save();
+  } catch (error) {
+    if (error instanceof mongoose.Error.DocumentNotFoundError) return { kind: 'conflict' };
+    throw error;
+  }
 
+  return { kind: 'saved', round, item, previousStatus, previousRoundStatus };
+}
+
+/** Audit, review flag, broadcasts and the session recompute — once, after the write. */
+async function finishItemStatus(
+  input: UpdateItemStatusInput,
+  {
+    round,
+    item,
+    previousStatus,
+    previousRoundStatus,
+  }: Extract<AppliedItemStatus, { kind: 'saved' }>,
+): Promise<{ round: OrderRoundDocument; item: IOrderItem }> {
   const isCancellation = input.status === ITEM_STATUS.CANCELLED;
 
   await auditService.record({
@@ -594,6 +657,34 @@ async function dropClosedSessions<T extends { sessionId: Types.ObjectId }>(
 }
 
 /**
+ * Drops rounds whose items leave nothing to cook or serve, whatever the round's
+ * stored status says.
+ *
+ * Before `applyItemStatus` guarded its write, two "served" taps landing
+ * together could leave a round stored as "ready" with every item served — a
+ * ticket nobody could clear. The items are the truth and the round status is
+ * derived from them, so the board derives it again here. That clears the ones
+ * already in the database without rewriting them.
+ */
+function dropFinishedRounds<T extends { items: { status: ItemStatus }[] }>(
+  rounds: T[],
+  keepServed = false,
+): T[] {
+  return rounds.filter((round) => {
+    const derived = deriveRoundStatus(
+      round.items.map((item) => ({
+        status: item.status,
+        quantity: 0,
+        unitPrice: 0,
+        taxPercent: 0,
+      })),
+    );
+    if (derived === ROUND_STATUS.CANCELLED) return false;
+    return keepServed || derived !== ROUND_STATUS.SERVED;
+  });
+}
+
+/**
  * Which table pays, for every session on the board whose bill was moved.
  *
  * Two reads for the whole board, not one per ticket: the moved sessions, then
@@ -668,8 +759,9 @@ export async function getKitchenQueue(options: KitchenQueueOptions = {}): Promis
     placedAt: { $gte: lookbackCutoff(options.sinceMinutes) },
   };
 
-  const rounds = await dropClosedSessions(
-    await OrderRound.find(query).sort({ placedAt: 1 }).lean(),
+  const rounds = dropFinishedRounds(
+    await dropClosedSessions(await OrderRound.find(query).sort({ placedAt: 1 }).lean()),
+    options.includeServed === true,
   );
 
   // Items 86'd since the order was placed get flagged on the ticket.
@@ -701,14 +793,16 @@ export async function getUnservedReadyRounds(thresholdMinutes = env.readyOrderEs
   const cutoff = new Date(Date.now() - thresholdMinutes * 60_000);
   // Same ghost, different screen: without this a freed table nags the floor to
   // go and serve an order that no longer has anybody sitting in front of it.
-  const rounds = await dropClosedSessions(
-    await OrderRound.find({
-      status: ROUND_STATUS.READY,
-      readyAt: { $lte: cutoff },
-      placedAt: { $gte: lookbackCutoff() },
-    })
-      .sort({ readyAt: 1 })
-      .lean(),
+  const rounds = dropFinishedRounds(
+    await dropClosedSessions(
+      await OrderRound.find({
+        status: ROUND_STATUS.READY,
+        readyAt: { $lte: cutoff },
+        placedAt: { $gte: lookbackCutoff() },
+      })
+        .sort({ readyAt: 1 })
+        .lean(),
+    ),
   );
 
   return rounds.map((round) => ({
