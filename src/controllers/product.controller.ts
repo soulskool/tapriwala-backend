@@ -1,4 +1,4 @@
-import type { KitchenStation } from '../config/constants.js';
+import { BUSINESS_TIMEZONE, type KitchenStation } from '../config/constants.js';
 import * as productService from '../services/product.service.js';
 import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -129,4 +129,16 @@ export const deleteProductImage = asyncHandler(async (req, res) => {
 /** GET /products/audit — duplicate codes/names, zero prices, missing categories. */
 export const auditCatalogue = asyncHandler(async (_req, res) => {
   return sendSuccess(res, await productService.auditCatalogue());
+});
+
+/** GET /products/export/xlsx — every non-deleted menu item as a workbook. */
+export const menuXlsx = asyncHandler(async (_req, res) => {
+  const { buffer } = await productService.buildMenuWorkbook();
+  const day = new Date().toLocaleDateString('en-CA', { timeZone: BUSINESS_TIMEZONE });
+  res.setHeader(
+    'Content-Type',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  );
+  res.setHeader('Content-Disposition', `attachment; filename="menu-${day}.xlsx"`);
+  return res.send(buffer);
 });

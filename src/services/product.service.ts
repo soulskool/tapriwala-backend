@@ -1,3 +1,5 @@
+import ExcelJS from 'exceljs';
+
 import {
   AUDIT_ACTION,
   AUDIT_ENTITY,
@@ -455,4 +457,71 @@ export async function auditCatalogue(): Promise<Record<string, unknown>> {
     missingCategory,
     unavailableToday: products.filter((p) => !p.isAvailable).map((p) => p.productCode),
   };
+}
+
+// ─── Excel export ────────────────────────────────────────────────────────────
+
+/**
+ * The whole menu as an .xlsx workbook — the admin Menu page's download.
+ *
+ * Every item that has not been deleted, retired ones included: the Menu page
+ * hides retired items, and this sheet is where an owner goes to find out what
+ * the catalogue actually holds. "On menu" tells the two apart.
+ *
+ * `imageKey` is left out on purpose. It is the storage driver's handle, not
+ * something a person can use; the photo URL is.
+ */
+export async function buildMenuWorkbook(): Promise<{ buffer: Buffer; rowCount: number }> {
+  const products = await ProductMaster.find({ ...NOT_DELETED })
+    .sort({ category: 1, displayOrder: 1, displayName: 1 })
+    .lean();
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Tapriwala by Treatmeets';
+
+  const sheet = workbook.addWorksheet('Menu');
+  sheet.columns = [
+    { header: 'Code', key: 'productCode', width: 12 },
+    { header: 'Item', key: 'displayName', width: 30 },
+    { header: 'POS name', key: 'posName', width: 30 },
+    { header: 'Category', key: 'category', width: 20 },
+    { header: 'Description', key: 'description', width: 40 },
+    { header: 'Price', key: 'price', width: 10, style: { numFmt: '#,##0.00' } },
+    { header: 'Tax %', key: 'taxPercent', width: 8 },
+    { header: 'Station', key: 'kitchenStation', width: 12 },
+    { header: 'Display order', key: 'displayOrder', width: 13 },
+    { header: 'Available today', key: 'isAvailable', width: 15 },
+    { header: 'On menu', key: 'isActive', width: 10 },
+    { header: 'Photo URL', key: 'imageUrl', width: 40 },
+    { header: 'Added', key: 'createdAt', width: 20, style: { numFmt: 'dd-mmm-yyyy hh:mm' } },
+    { header: 'Last changed', key: 'updatedAt', width: 20, style: { numFmt: 'dd-mmm-yyyy hh:mm' } },
+  ];
+  sheet.getRow(1).font = { bold: true };
+  sheet.views = [{ state: 'frozen', ySplit: 1 }];
+  sheet.autoFilter = {
+    from: { row: 1, column: 1 },
+    to: { row: 1, column: sheet.columns.length },
+  };
+
+  for (const product of products) {
+    sheet.addRow({
+      productCode: product.productCode,
+      displayName: product.displayName,
+      posName: product.posName,
+      category: product.category,
+      description: product.description ?? '',
+      price: product.price,
+      taxPercent: product.taxPercent,
+      kitchenStation: product.kitchenStation,
+      displayOrder: product.displayOrder ?? 0,
+      isAvailable: product.isAvailable ? 'Yes' : 'No',
+      isActive: product.isActive ? 'Yes' : 'No',
+      imageUrl: product.imageUrl ?? '',
+      createdAt: product.createdAt ? new Date(product.createdAt) : null,
+      updatedAt: product.updatedAt ? new Date(product.updatedAt) : null,
+    });
+  }
+
+  const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+  return { buffer, rowCount: products.length };
 }

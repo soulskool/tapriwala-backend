@@ -24,6 +24,11 @@ router.get('/', validate(listProductsValidation), productController.list);
 router.get('/menu', productController.menu);
 router.get('/categories', productController.categories);
 router.get('/audit', authorize(ROLES.ADMIN), productController.auditCatalogue);
+/**
+ * The admin Menu page's Excel download. Registered before `/:id`, or "export"
+ * would be read as a product id and the ObjectId validator would answer 400.
+ */
+router.get('/export/xlsx', authorize(ROLES.ADMIN), productController.menuXlsx);
 router.get('/:id', validate([objectIdParam('id', 'Product id')]), productController.getById);
 
 /**
